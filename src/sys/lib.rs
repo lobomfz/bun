@@ -1475,6 +1475,7 @@ impl Tag {
     pub const ioctl: Tag = Tag(104);
     pub const getrlimit: Tag = Tag(105);
     pub const setrlimit: Tag = Tag(106);
+    pub const socket: Tag = Tag(107);
     // PORT NOTE: sys.zig folds `inotify_init1`/`inotify_add_watch` under the
     // generic `.watch` tag; `INotifyWatcher.rs` was ported against the
     // draft-b1 enum that had a distinct `.inotify` variant. Alias to `.watch`
@@ -1484,7 +1485,7 @@ impl Tag {
     /// `@tagName(self)` — must match sys.zig spelling exactly (JS-facing
     /// `err.syscall` string; node-compat code matches on it).
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 107] = [
+        const NAMES: [&str; 108] = [
             "TODO",
             "dup",
             "access",
@@ -1593,6 +1594,7 @@ impl Tag {
             "ioctl",
             "getrlimit",
             "setrlimit",
+            "socket",
         ];
         NAMES.get(self.0 as usize).copied().unwrap_or("unknown")
     }

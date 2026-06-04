@@ -164,6 +164,18 @@ pub struct VirtualMachine {
     pub main_hash: u32,
     /// Set if code overrides Bun.main to a custom value.
     pub overridden_main: crate::strong::Optional,
+    /// Adopt callback installed by `Bun.fd.serve`. When set, `parseHandle`
+    /// invokes it with `(message, fd)` for incoming `net.Socket` `NODE_HANDLE`
+    /// frames instead of building a `net.Socket` + emitting `'message'`.
+    pub ipc_adopt_handle: crate::strong::Optional,
+    /// Holds the loop ref while an adopt callback is installed, so
+    /// `await Bun.fd.serve(...)` doesn't exit before the first fd. Symmetric to
+    /// `Listener::poll_ref` for `Bun.listen`.
+    pub ipc_adopt_keep_alive: bun_io::KeepAlive,
+    /// User ref intent for the adopt loop hold (`setIpcAdoptRef`). Defaults to
+    /// `true` like `Bun.listen`, and survives the listen-FilePoll -> keep-alive
+    /// baton handoff in `on_fd_handle_accept`.
+    pub ipc_adopt_ref_on_connect: bool,
     pub entry_point: bun_bundler::entry_points::ServerEntryPoint,
     pub origin: bun_url::URL<'static>,
     // TODO(b2-cycle): `node_fs` is `Option<Box<bun_runtime::node::fs::NodeFS>>`.
@@ -2124,6 +2136,12 @@ impl VirtualMachine {
             // silently disable certificate verification. Write `None` explicitly.
             addr_of_mut!((*vm).default_tls_reject_unauthorized).write(None);
             addr_of_mut!((*vm).ipc).write(None);
+            // `KeepAlive::default()` is `Status::Inactive` (=1); zero bytes
+            // would decode as `Status::Active` (=0), so write the canonical default.
+            addr_of_mut!((*vm).ipc_adopt_keep_alive).write(bun_io::KeepAlive::default());
+            // Zero bytes decode as `false`; the adopt loop hold defaults to
+            // `true` (mirrors `Bun.listen`), so write it explicitly.
+            addr_of_mut!((*vm).ipc_adopt_ref_on_connect).write(true);
             // Non-zero-valid container fields: `Vec`/`Box`/`HashMap`/
             // `ArrayHashMap` all carry a `NonNull` (dangling when empty), and
             // `URL` is a struct of `&[u8]` references — all-zero bytes violate
@@ -4527,6 +4545,8 @@ impl VirtualMachine {
         drop(core::mem::take(&mut self.resolved_path_dups));
 
         self.overridden_main.deinit();
+        self.ipc_adopt_keep_alive.disable();
+        self.ipc_adopt_handle.deinit();
 
         // PORT NOTE: Zig frees `timer`/`entry_point` as value fields of `self`;
         // here they live in the high-tier `RuntimeState` box, so dispatch the
@@ -6470,6 +6490,13 @@ impl VirtualMachine {
             prefetched_source_code: None,
             name: None,
         })
+    }
+
+    /// True if this process already has an IPC channel (`NODE_CHANNEL_FD` or
+    /// `Bun.fd.serve`). Unlike `get_ipc_instance`, never materializes it — safe
+    /// as a guard before taking the slot.
+    pub fn has_ipc_instance(&self) -> bool {
+        self.ipc.is_some()
     }
 
     /// Spec VirtualMachine.zig:3989 `initIPCInstance`.

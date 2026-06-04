@@ -193,7 +193,7 @@ const EV_EOF: u16 = 0x8000;
 /// crates; `__bun_run_file_poll` (link-time, in `bun_runtime::dispatch`)
 /// matches on this and calls the per-kind handler directly — same enum-dispatch
 /// shape as `EventLoopCtx`, with the match on the runtime side because there
-/// are 13 variants × 1 dispatch fn (vs 2 × 9 for `EventLoopCtx`).
+/// are 14 variants × 1 dispatch fn (vs 2 × 9 for `EventLoopCtx`).
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum PollTag {
@@ -211,6 +211,7 @@ pub enum PollTag {
     TerminalPoll,
     ParentDeathWatchdog,
     LifecycleScriptSubprocessOutputReader,
+    FdHandleAccept,
 }
 
 /// Compatibility module — call sites in `bun_runtime`/`bun_install` still spell
@@ -234,6 +235,7 @@ pub mod poll_tag {
     pub const PARENT_DEATH_WATCHDOG: PollTag = PollTag::ParentDeathWatchdog;
     pub const LIFECYCLE_SCRIPT_SUBPROCESS_OUTPUT_READER: PollTag =
         PollTag::LifecycleScriptSubprocessOutputReader;
+    pub const FD_HANDLE_ACCEPT: PollTag = PollTag::FdHandleAccept;
 }
 
 #[derive(Copy, Clone)]
@@ -730,7 +732,7 @@ impl FilePoll {
         }
         #[cfg(target_os = "macos")]
         {
-            use bun_sys::darwin::{EV, EVFILT, NOTE, kevent64_s};
+            use bun_sys::darwin::{kevent64_s, EV, EVFILT, NOTE};
             // SAFETY: all-zero is a valid kevent64_s
             let mut changelist: [kevent64_s; 2] = bun_core::ffi::zeroed();
             let one_shot_flag: u16 = if !self.flags.contains(Flags::OneShot) {
@@ -830,7 +832,7 @@ impl FilePoll {
         }
         #[cfg(target_os = "freebsd")]
         {
-            use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE, kevent};
+            use bun_sys::freebsd::{kevent, Kevent, EV, EVFILT, NOTE};
             // SAFETY: all-zero is a valid Kevent
             let mut changelist: [Kevent; 1] = bun_core::ffi::zeroed();
             let one_shot_flag: u16 = if !self.flags.contains(Flags::OneShot) {
@@ -1030,7 +1032,7 @@ impl FilePoll {
         }
         #[cfg(target_os = "macos")]
         {
-            use bun_sys::darwin::{EV, EVFILT, NOTE, kevent64, kevent64_s};
+            use bun_sys::darwin::{kevent64, kevent64_s, EV, EVFILT, NOTE};
             // SAFETY: all-zero is a valid kevent64_s
             let mut changelist: [kevent64_s; 2] = bun_core::ffi::zeroed();
 
@@ -1133,7 +1135,7 @@ impl FilePoll {
         }
         #[cfg(target_os = "freebsd")]
         {
-            use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE, kevent};
+            use bun_sys::freebsd::{kevent, Kevent, EV, EVFILT, NOTE};
             // SAFETY: all-zero is a valid Kevent
             let mut changelist: [Kevent; 2] = bun_core::ffi::zeroed();
             let ident = usize::try_from(fd.native()).expect("int cast");

@@ -783,6 +783,22 @@ pub unsafe fn __bun_run_file_poll(poll: *mut FilePoll, size_or_offset: i64) {
             })
         }
 
+        poll_tag::FD_HANDLE_ACCEPT => {
+            // `Bun.fd.serve` listen socket is readable: accept the peer and
+            // wire its fd as the VM IPC channel. Linux-only.
+            #[cfg(target_os = "linux")]
+            {
+                let listener = owner.ptr.cast::<bun_jsc::ipc::FdHandleAcceptListener>();
+                // SAFETY: tag matched, so `owner.ptr` is a live
+                // `*mut FdHandleAcceptListener` set at `FilePoll::init`; `poll`
+                // is live for this call (caller contract).
+                unsafe { bun_jsc::ipc::on_fd_handle_accept(poll, listener) };
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                debug_assert!(false, "FdHandleAccept poll on non-linux");
+            }
+        }
         poll_tag::NULL => {
             // Zig: `else => log("onUpdate ... disconnected? (maybe: {s})")`.
             // The low-tier `on_update` already logged before calling the hook

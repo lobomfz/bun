@@ -5,7 +5,7 @@ use crate as jsc;
 use crate::js_value::Protected;
 use crate::json_line_buffer::JSONLineBuffer;
 use crate::virtual_machine::VirtualMachine;
-use crate::{JSGlobalObject, JSValue, JsError, JsResult, SerializedFlags, Task};
+use crate::{CallFrame, JSGlobalObject, JSValue, JsError, JsResult, SerializedFlags, SysErrorJsc, Task};
 use bun_collections::{ByteVecExt, VecExt};
 use bun_core::{Output, handle_oom};
 use bun_core::{String as BunString, immutable as strings};
@@ -460,6 +460,9 @@ mod json {
     pub(super) fn get_nack_packet() -> &'static [u8] {
         b"{\"cmd\":\"NODE_HANDLE_NACK\"}\n"
     }
+    pub(super) fn get_handle_packet() -> &'static [u8] {
+        b"{\"cmd\":\"NODE_HANDLE\",\"type\":\"net.Socket\",\"message\":{}}\n"
+    }
 
     // In order to not have to do a property lookup internal messages sent from Bun will have a single u8 prepended to them
     // to be able to distinguish whether it is a regular json message or an internal one for cluster ipc communication.
@@ -666,6 +669,10 @@ pub fn get_nack_packet(mode: Mode) -> &'static [u8] {
     }
 }
 
+pub fn get_handle_packet() -> &'static [u8] {
+    json::get_handle_packet()
+}
+
 pub type Socket = bun_uws::SocketHandler<false>;
 // TODO(port): uws.NewSocketHandler(false) — verify generic shape in bun_uws
 
@@ -840,6 +847,10 @@ pub struct SendQueue {
     pub internal_msg_queue: InternalMsgHolder,
     incoming: IncomingBuffer,
     pub incoming_fd: Option<Fd>,
+    /// `Bun.fd` fire-and-forget channels set this so the RX path skips the
+    /// `NODE_HANDLE_ACK`/`NACK` reply — the sender never reads it. `false` for
+    /// normal Node IPC.
+    pub suppress_handle_ack: bool,
 
     pub socket: SocketUnion,
     /// BACKREF to the embedding owner (`Subprocess` or `IPCInstance`). The
@@ -921,6 +932,7 @@ impl SendQueue {
             internal_msg_queue: InternalMsgHolder::default(),
             incoming: IncomingBuffer::init(mode),
             incoming_fd: None,
+            suppress_handle_ack: false,
             socket,
             owner,
             close_next_tick: None,
@@ -1822,24 +1834,27 @@ fn handle_ipc_message(
                 // Handle NODE_HANDLE message
                 let ack = send_queue.incoming_fd.is_some();
 
-                let packet = if ack {
-                    get_ack_packet(send_queue.mode)
-                } else {
-                    get_nack_packet(send_queue.mode)
-                };
-                let mut handle = SendHandle {
-                    data: StreamBuffer::default(),
-                    handle: None,
-                    callbacks: CallbackList::AckNack,
-                };
-                handle_oom(handle.data.write(packet));
+                // `Bun.fd` channels never read the reply — skip the ack/nack write.
+                if !send_queue.suppress_handle_ack {
+                    let packet = if ack {
+                        get_ack_packet(send_queue.mode)
+                    } else {
+                        get_nack_packet(send_queue.mode)
+                    };
+                    let mut handle = SendHandle {
+                        data: StreamBuffer::default(),
+                        handle: None,
+                        callbacks: CallbackList::AckNack,
+                    };
+                    handle_oom(handle.data.write(packet));
 
-                // Insert at appropriate position in send queue
-                send_queue.insert_message(handle);
+                    // Insert at appropriate position in send queue
+                    send_queue.insert_message(handle);
 
-                // Send if needed
-                log!("IPC call continueSend() from handleIPCMessage");
-                send_queue.continue_send(global_this, ContinueSendReason::NewMessageAppended);
+                    // Send if needed
+                    log!("IPC call continueSend() from handleIPCMessage");
+                    send_queue.continue_send(global_this, ContinueSendReason::NewMessageAppended);
+                }
 
                 if !ack {
                     return;
@@ -2306,6 +2321,344 @@ pub fn ipc_parse(
 ) -> JsResult<JSValue> {
     // `[[ZIG_EXPORT(zero_is_throw)]]`
     crate::cpp::IPCParse(global_object, target, serialized, fd)
+}
+
+// Native primitives backing `Bun.fd` (src/js/builtins/Fd.ts), reached via
+// `$newZigFunction("ipc.zig", …)` — not on the public `Bun.*` surface.
+// `accept_ipc_handle` binds + accepts one peer as the VM IPC channel and
+// registers the adopt callback; `parseHandle` (Ipc.ts) routes each incoming
+// `NODE_HANDLE` fd to it. Linux-only (SCM_RIGHTS).
+
+/// `Bun.fd.serve(...).close()` backend — tear down the pending listen socket
+/// pre-peer, or drop the adopted IPC channel post-peer, then release the
+/// keep-alive baton. Idempotent.
+#[bun_jsc::host_fn]
+pub fn close_ipc_adopt(
+    global_this: &JSGlobalObject,
+    _callframe: &CallFrame,
+) -> JsResult<JSValue> {
+    jsc::mark_binding!();
+    let vm = global_this.bun_vm().as_mut();
+    // No peer adopted yet: tear down the pending listen socket. After a peer
+    // connects, `on_fd_handle_accept` already consumed this.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(state) = IPC_LISTEN.with(|c| c.borrow_mut().take()) {
+            // SAFETY: single JS thread; `state` is the unique record from
+            // `accept_ipc_handle`, not yet consumed by `on_fd_handle_accept`
+            // (we just took it), so the poll and listener are live and
+            // unaliased.
+            let listen_fd = unsafe { Box::from_raw(state.listener) }.listen_fd;
+            unsafe { (*state.poll).deinit() };
+            let _ = bun_sys::close(Fd::from_native(listen_fd));
+            let mut z = state.path;
+            z.push(0);
+            let _ = bun_sys::unlink(bun_core::ZStr::from_slice_with_nul(&z));
+        }
+    }
+    // Peer already adopted: drop its IPC channel like `process.disconnect()`,
+    // so `close()` frees the live fd instead of leaking it until exit. No-op
+    // before any peer; `close_socket_next_tick` is idempotent.
+    if let Some(inst) = vm.get_ipc_instance() {
+        // SAFETY: `get_ipc_instance` returns the live boxed `IPCInstance`;
+        // its inline `SendQueue` is not aliased here.
+        unsafe { (*inst).data.close_socket_next_tick(true) };
+    }
+    vm.ipc_adopt_handle.deinit();
+    vm.ipc_adopt_keep_alive.unref(bun_io::js_vm_ctx());
+    Ok(JSValue::UNDEFINED)
+}
+
+/// `$newZigFunction("ipc.zig", "getIpcAdoptHandle", 0)` reader — returns the
+/// registered callback (a function JSValue) or undefined.
+#[bun_jsc::host_fn]
+pub fn get_ipc_adopt_handle(
+    global_this: &JSGlobalObject,
+    _callframe: &CallFrame,
+) -> JsResult<JSValue> {
+    jsc::mark_binding!();
+    let vm = global_this.bun_vm().as_mut();
+    Ok(vm.ipc_adopt_handle.get().unwrap_or(JSValue::UNDEFINED))
+}
+
+/// Record whether a `Bun.fd.serve` channel should keep the event loop alive
+/// until its peer connects (the default) and apply the intent to whatever holds
+/// the keep-alive baton right now — the live listen poll pre-peer, the IPC
+/// channel's `ipc_adopt_keep_alive` post-peer. `ref`/`unref` are idempotent, so
+/// a pre-peer toggle survives the handoff in `on_fd_handle_accept`.
+#[bun_jsc::host_fn]
+pub fn set_ipc_adopt_ref(
+    global_this: &JSGlobalObject,
+    callframe: &CallFrame,
+) -> JsResult<JSValue> {
+    jsc::mark_binding!();
+    let [want_value] = callframe.arguments_as_array::<1>();
+    let want = want_value.to_boolean();
+    let vm = global_this.bun_vm().as_mut();
+    vm.ipc_adopt_ref_on_connect = want;
+    let ctx = bun_io::js_vm_ctx();
+    #[cfg(target_os = "linux")]
+    {
+        let listen_poll = IPC_LISTEN.with(|c| c.borrow().as_ref().map(|s| s.poll));
+        if let Some(poll) = listen_poll {
+            // SAFETY: `IPC_LISTEN` holds the live registered poll until
+            // `on_fd_handle_accept` consumes it; single JS thread.
+            if want {
+                unsafe { (*poll).ref_(ctx) };
+            } else {
+                unsafe { (*poll).unref(ctx) };
+            }
+            return Ok(JSValue::UNDEFINED);
+        }
+    }
+    if want {
+        vm.ipc_adopt_keep_alive.ref_(ctx);
+    } else {
+        vm.ipc_adopt_keep_alive.unref(ctx);
+    }
+    Ok(JSValue::UNDEFINED)
+}
+
+/// Owner of the `FD_HANDLE_ACCEPT` one-shot poll: the listen fd. Heap-boxed
+/// at `accept_ipc_handle`, freed when the poll fires.
+#[cfg(target_os = "linux")]
+pub struct FdHandleAcceptListener {
+    pub listen_fd: core::ffi::c_int,
+}
+
+/// Pending `Bun.fd.serve` listen state, kept so `close()` can tear down the
+/// server before any peer is adopted (unregister poll, close listen fd, unlink
+/// path). One active `serve` per VM; `on_fd_handle_accept` clears it on adopt.
+#[cfg(target_os = "linux")]
+struct IpcListenState {
+    poll: *mut bun_io::FilePoll,
+    listener: *mut FdHandleAcceptListener,
+    path: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static IPC_LISTEN: core::cell::RefCell<Option<IpcListenState>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Dispatch target for `poll_tag::FD_HANDLE_ACCEPT` (see `bun_runtime::dispatch`).
+/// The `Bun.fd.serve` listen socket is readable, so accept the waiting
+/// control-channel peer, tear down the one-shot listen poll, close the listen
+/// fd, and wire the peer fd as the VM IPC channel.
+///
+/// # Safety
+/// `poll` must be the live `FilePoll` whose owner is `listener`, and `listener`
+/// the box leaked at `accept_ipc_handle`. Both hold for the single dispatch of
+/// a one-shot poll.
+#[cfg(target_os = "linux")]
+pub unsafe fn on_fd_handle_accept(
+    poll: *mut bun_io::FilePoll,
+    listener: *mut FdHandleAcceptListener,
+) {
+    // SAFETY: sole owner — the one-shot poll fires at most once.
+    let listen_fd = unsafe { Box::from_raw(listener) }.listen_fd;
+
+    // Non-blocking listen socket, so a spurious wakeup won't stall here.
+    let peer_fd = unsafe {
+        libc::accept4(
+            listen_fd,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            libc::SOCK_CLOEXEC,
+        )
+    };
+
+    // Tear down the one-shot poll and close the listen socket — one peer only.
+    // SAFETY: `poll` is live for this call; `deinit` decays `self` to a raw
+    // pointer before touching the pool store.
+    unsafe { (*poll).deinit() };
+    let _ = bun_sys::close(Fd::from_native(listen_fd));
+
+    // Poll + listener consumed; drop the `close()` bookkeeping (frees only the
+    // path `Vec` — the raw pointers were just torn down, no `Drop` to re-run).
+    IPC_LISTEN.with(|c| {
+        c.borrow_mut().take();
+    });
+
+    let vm = crate::virtual_machine::VirtualMachine::get_mut();
+
+    if peer_fd < 0 {
+        // Peer vanished between the readable wakeup and accept(). Clear the
+        // callback; `deinit` already released the poll's keep-alive.
+        vm.ipc_adopt_handle.deinit();
+        bun_core::warn!("Bun.fd.serve: accept() failed; no IPC channel established");
+        return;
+    }
+
+    vm.init_ipc_instance(Fd::from_uv(peer_fd), Mode::Json);
+    if let Some(inst) = vm.get_ipc_instance() {
+        // SAFETY: `inst` is the IPCInstance just materialized; its inline
+        // SendQueue is not aliased here.
+        unsafe { (*inst).data.suppress_handle_ack = true };
+        if vm.ipc_adopt_ref_on_connect {
+            vm.ipc_adopt_keep_alive.ref_(bun_io::js_vm_ctx());
+        }
+    }
+}
+
+/// `Bun.fd.serve` backend — bind + listen on a Unix socket and register the
+/// adopt callback. The first peer is accepted async by `on_fd_handle_accept`
+/// (the `FD_HANDLE_ACCEPT` poll), which wires its fd in as the IPC channel —
+/// no pre-connected `NODE_CHANNEL_FD` needed. Linux-only.
+#[bun_jsc::host_fn]
+#[cfg(target_os = "linux")]
+pub fn accept_ipc_handle(
+    global_this: &JSGlobalObject,
+    callframe: &CallFrame,
+) -> JsResult<JSValue> {
+    jsc::mark_binding!();
+
+    let [path_value, cb] = callframe.arguments_as_array::<2>();
+    if !path_value.is_string() {
+        return Err(global_this.throw_invalid_arguments(format_args!(
+            "Bun.fd.serve: unixPath must be a string"
+        )));
+    }
+
+    // One IPC channel per process: refuse rather than clobber. `has_ipc_instance`
+    // catches NODE_CHANNEL_FD or an adopted peer; a set `ipc_adopt_handle`
+    // catches a `serve()` still awaiting its first peer. Pure slot inspection.
+    let slot_taken = {
+        let vm = global_this.bun_vm().as_mut();
+        vm.has_ipc_instance() || vm.ipc_adopt_handle.get().is_some()
+    };
+    if slot_taken {
+        return Err(global_this.throw(format_args!(
+            "Bun.fd.serve: this process already has an IPC channel"
+        )));
+    }
+
+    let path_bytes = {
+        let s = bun_core::OwnedString::new(path_value.to_bun_string(global_this)?);
+        s.to_utf8().slice().to_vec()
+    };
+    let path_cap = core::mem::size_of::<libc::sockaddr_un>()
+        - core::mem::offset_of!(libc::sockaddr_un, sun_path);
+    if path_bytes.len() + 1 > path_cap {
+        return Err(global_this.throw(format_args!(
+            "Bun.fd.serve: unix path too long ({} bytes, max {})",
+            path_bytes.len(),
+            path_cap - 1
+        )));
+    }
+
+    // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC — non-blocking so the async
+    // accept in `on_fd_handle_accept` never stalls the event loop on a wakeup.
+    let sfd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if sfd < 0 {
+        let err = bun_sys::Error::from_code(bun_sys::get_errno(sfd), bun_sys::Tag::socket);
+        return Err(global_this.throw_value(err.to_js(global_this)));
+    }
+
+    let close_fd = |fd: c_int| {
+        let _ = bun_sys::close(Fd::from_native(fd));
+    };
+
+    // Best-effort unlink — ignore errors (no prior file is fine).
+    {
+        let mut z = path_bytes.clone();
+        z.push(0);
+        let _ = bun_sys::unlink(bun_core::ZStr::from_slice_with_nul(&z));
+    }
+
+    let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // SAFETY: sun_path is [c_char; 108]; len was bounds-checked above.
+    for (i, b) in path_bytes.iter().enumerate() {
+        addr.sun_path[i] = *b as core::ffi::c_char;
+    }
+    addr.sun_path[path_bytes.len()] = 0;
+
+    let addr_len: libc::socklen_t = {
+        let path_offset = core::mem::offset_of!(libc::sockaddr_un, sun_path);
+        (path_offset + path_bytes.len() + 1) as libc::socklen_t
+    };
+
+    let bind_rc = unsafe {
+        libc::bind(
+            sfd,
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if bind_rc < 0 {
+        let err = bun_sys::Error::from_code(bun_sys::get_errno(bind_rc), bun_sys::Tag::bind2)
+            .with_path(&path_bytes);
+        close_fd(sfd);
+        return Err(global_this.throw_value(err.to_js(global_this)));
+    }
+
+    let listen_rc = unsafe { libc::listen(sfd, 1) };
+    if listen_rc < 0 {
+        let err = bun_sys::Error::from_code(bun_sys::get_errno(listen_rc), bun_sys::Tag::listen);
+        close_fd(sfd);
+        return Err(global_this.throw_value(err.to_js(global_this)));
+    }
+
+    let vm = global_this.bun_vm().as_mut();
+    vm.ipc_adopt_handle.set(global_this, cb);
+
+    // The FD_HANDLE_ACCEPT poll fires `on_fd_handle_accept` on the first peer,
+    // so `serve()` resolves once listening, not on a peer.
+    let listener = Box::into_raw(Box::new(FdHandleAcceptListener { listen_fd: sfd }));
+    let ctx = bun_io::js_vm_ctx();
+    let poll = bun_io::FilePoll::init(
+        ctx,
+        Fd::from_native(sfd),
+        Default::default(),
+        bun_io::Owner::new(bun_io::PollTag::FdHandleAccept, listener.cast()),
+    );
+
+    // SAFETY: `poll` was just allocated by `FilePoll::init` and is uniquely
+    // owned here; `Loop::get()` is this JS thread's event loop.
+    let reg =
+        unsafe { (*poll).register(&mut *bun_io::Loop::get(), bun_io::PollKind::Readable, true) };
+    if let bun_sys::Result::Err(err) = reg {
+        // Registration failed: unwind everything we set up.
+        // SAFETY: `poll` is the slot just allocated and `listener` the box just
+        // leaked; neither is aliased.
+        unsafe { (*poll).deinit() };
+        drop(unsafe { Box::from_raw(listener) });
+        vm.ipc_adopt_handle.deinit();
+        close_fd(sfd);
+        return Err(global_this.throw_value(err.to_js(global_this)));
+    }
+
+    // Keep the loop alive until the peer connects; the baton passes to the IPC
+    // channel once `on_fd_handle_accept` adopts the fd.
+    // SAFETY: `poll` is registered and uniquely owned here.
+    unsafe { (*poll).ref_(ctx) };
+
+    IPC_LISTEN.with(|c| {
+        *c.borrow_mut() = Some(IpcListenState {
+            poll,
+            listener,
+            path: path_bytes,
+        });
+    });
+
+    Ok(JSValue::UNDEFINED)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[bun_jsc::host_fn]
+pub fn accept_ipc_handle(
+    global_this: &JSGlobalObject,
+    _callframe: &CallFrame,
+) -> JsResult<JSValue> {
+    Err(global_this.throw(format_args!("Bun.fd.serve is Linux-only")))
 }
 
 // ported from: src/jsc/ipc.zig

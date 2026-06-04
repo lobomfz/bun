@@ -2421,6 +2421,54 @@ impl<const SSL: bool> NewSocket<SSL> {
         Ok(JSValue::UNDEFINED)
     }
 
+    /// `socket.sendHandle(target)` — internal primitive backing
+    /// `Bun.fd.HandleChannel.send`. Emits one `NODE_HANDLE` frame on this IPC
+    /// channel carrying `target`'s fd via `SCM_RIGHTS`; the peer's `parseHandle`
+    /// routes it to the adopt callback. Linux-only. Returns `true` on a full
+    /// write; `false` on `EAGAIN` or a detached channel/target.
+    #[bun_jsc::host_fn(method)]
+    pub fn send_handle(
+        this: &Self,
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        jsc::mark_binding!();
+        if SSL {
+            return Err(global.throw(format_args!("sendHandle requires a plain TCPSocket channel")));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (this, callframe);
+            return Err(global.throw(format_args!("sendHandle is POSIX-only (SCM_RIGHTS)")));
+        }
+        #[cfg(unix)]
+        {
+            let args = callframe.arguments_old::<1>();
+            let Some(target) = args.ptr[0].as_::<TCPSocket>() else {
+                return Err(
+                    global.throw_invalid_arguments(format_args!(
+                        "sendHandle(target) expects a TCPSocket"
+                    )),
+                );
+            };
+            // SAFETY: `as_` returned a non-null `*mut TCPSocket` owned by the JS wrapper.
+            let target_socket: &TCPSocket = unsafe { &*target };
+
+            let target_fd: i32 = target_socket.socket.get().fd().native();
+            if target_fd < 0 {
+                return Ok(JSValue::FALSE);
+            }
+
+            let frame = bun_jsc::ipc::get_handle_packet();
+            let n = this.socket.get().write_fd(frame, target_fd);
+            if n as usize == frame.len() {
+                Ok(JSValue::TRUE)
+            } else {
+                Ok(JSValue::FALSE)
+            }
+        }
+    }
+
     #[bun_jsc::host_fn(method)]
     pub fn shutdown(
         this: &Self,

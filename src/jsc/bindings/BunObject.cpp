@@ -654,6 +654,19 @@ static JSValue constructBunPeekObject(VM& vm, JSObject* bunObject)
     return peekFunction;
 }
 
+static JSValue constructBunFdObject(VM& vm, JSObject* bunObject)
+{
+    JSGlobalObject* globalObject = bunObject->globalObject();
+    JSC::JSObject* fdObject = JSC::constructEmptyObject(globalObject);
+    JSFunction* serveFn = JSFunction::create(vm, globalObject, fdServeCodeGenerator(vm), globalObject->globalScope());
+    JSFunction* connectFn = JSFunction::create(vm, globalObject, fdConnectCodeGenerator(vm), globalObject->globalScope());
+    fdObject->putDirect(vm, JSC::Identifier::fromString(vm, "serve"_s), serveFn,
+        JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete | 0);
+    fdObject->putDirect(vm, JSC::Identifier::fromString(vm, "connect"_s), connectFn,
+        JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete | 0);
+    return fdObject;
+}
+
 extern "C" uint64_t Bun__readOriginTimer(void*);
 extern "C" double Bun__readOriginTimerStart(void*);
 
@@ -958,6 +971,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     enableANSIColors                               BunObject_lazyPropCb_wrap_enableANSIColors                          DontDelete|PropertyCallback
     env                                            constructEnvObject                                                  ReadOnly|DontDelete|PropertyCallback
     escapeHTML                                     jsFunctionBunEscapeHTML                                             DontDelete|Function 2
+    fd                                             constructBunFdObject                                                ReadOnly|DontDelete|PropertyCallback
     fetch                                          constructBunFetchObject                                             ReadOnly|DontDelete|PropertyCallback
     file                                           BunObject_callback_file                                             DontDelete|Function 1
     fileURLToPath                                  functionFileURLToPath                                               DontDelete|Function 1

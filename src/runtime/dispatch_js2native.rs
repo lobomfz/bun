@@ -49,6 +49,12 @@ pub use bun_jsc::virtual_machine_exports::Bun__setSyntheticAllocationLimitForTes
 // `src/jsc/ipc.zig emitHandleIPCMessage` is implemented in this crate
 // (`ipc_host.rs`) because it dereferences `Subprocess`, a runtime type.
 pub use crate::ipc_host::emit_handle_ipc_message as jsc_ipc_emit_handle_ipc_message;
+// `getIpcAdoptHandle` reads `vm.ipc_adopt_handle` only — stays in `bun_jsc::ipc`.
+pub use bun_jsc::ipc::get_ipc_adopt_handle as jsc_ipc_get_ipc_adopt_handle;
+// `Bun.fd` glue (Fd.ts), called via `$newZigFunction("ipc.zig", …)`.
+pub use bun_jsc::ipc::accept_ipc_handle as jsc_ipc_accept_ipc_handle;
+pub use bun_jsc::ipc::close_ipc_adopt as jsc_ipc_close_ipc_adopt;
+pub use bun_jsc::ipc::set_ipc_adopt_ref as jsc_ipc_set_ipc_adopt_ref;
 
 // ── src/string/*.zig ────────────────────────────────────────────────────────
 pub use bun_jsc::bun_string_jsc::js_escape_reg_exp as string_escape_reg_exp_js_escape_reg_exp;

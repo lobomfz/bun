@@ -6683,6 +6683,107 @@ declare module "bun" {
   ): Promise<udp.ConnectedSocket<DataBinaryType>>;
 
   /**
+   * File-descriptor handoff between unrelated processes over a Unix socket
+   * control channel. Frames are `NODE_HANDLE` + `SCM_RIGHTS` (Linux-only).
+   *
+   * Use `Bun.fd.serve` on the receiver side to bind/listen on a Unix socket
+   * and adopt incoming fds; use `Bun.fd.connect` on the sender side to dial
+   * the channel and forward fds via {@link HandleChannel.send}.
+   *
+   * @category HTTP & Networking
+   */
+  namespace fd {
+    export interface ServeOptions<Data = undefined> {
+      /** Unix socket path to bind. */
+      unix: string;
+      /**
+       * Adopt each forwarded fd as a {@link Socket} dispatched through this
+       * handler (its `open(socket)` fires once the fd is wired). Provide
+       * exactly one of `socket` or `onHandle`.
+       */
+      socket?: SocketHandler<Data>;
+      /**
+       * Receive each forwarded fd raw, as a file-descriptor number; the caller
+       * owns the descriptor's lifecycle. Provide exactly one of `socket` or
+       * `onHandle`.
+       */
+      onHandle?: (message: unknown, fd: number) => void;
+    }
+
+    export interface ConnectOptions {
+      /** Unix socket path to dial. */
+      unix: string;
+      /**
+       * Reconnect policy used until the peer binds the path. The returned
+       * promise rejects with a timeout `Error` once `maxMs` elapses without
+       * connecting; `intervalMs` is the delay between attempts.
+       */
+      retry?: { intervalMs?: number; maxMs?: number };
+      /** Called when the channel buffer drains after a backpressured send. */
+      drain?(): void;
+      /** Called when the underlying channel closes. */
+      close?(): void;
+      /** Called on a transport error. */
+      error?(err: Error): void;
+    }
+
+    /**
+     * Bind, listen, and start accepting peers on a Unix socket. Synchronous:
+     * returns a {@link HandleServer} once listening (mirrors {@link Bun.listen}),
+     * not on the first peer. Linux-only; throws elsewhere.
+     */
+    export function serve<Data = undefined>(options: ServeOptions<Data>): HandleServer;
+
+    /**
+     * Connect to a peer that called {@link serve}. Resolves to a
+     * {@link HandleChannel} ready for {@link HandleChannel.send}.
+     */
+    export function connect(options: ConnectOptions): Promise<HandleChannel>;
+  }
+
+  /**
+   * Handle to a server bound via {@link Bun.fd.serve}.
+   */
+  interface HandleServer {
+    readonly unix: string;
+    /**
+     * Stop the server and give up this process's IPC slot. Before any peer
+     * connects this closes and unlinks the listen socket; once a peer has
+     * connected it shuts the adopted control channel, so the peer observes the
+     * drop. Idempotent.
+     */
+    close(): Promise<void>;
+    ref(): void;
+    unref(): void;
+  }
+
+  /**
+   * Sender side of a {@link Bun.fd} channel, returned by {@link Bun.fd.connect}.
+   * Send-only: it forwards fds via {@link HandleChannel.send} and surfaces
+   * transport state through `'drain'`/`'close'`/`'error'`. It does not receive
+   * frames.
+   */
+  interface HandleChannel {
+    /**
+     * Forward a file descriptor (a connected {@link Socket}) to the peer in a
+     * `NODE_HANDLE` + `SCM_RIGHTS` frame. `message` must be `undefined` — the
+     * zero-alloc primitive frames a handle only; pure-message frames are
+     * unsupported. Returns `false` when the socket buffer is full; wait for
+     * `'drain'` before resending. `callback`, if provided, fires with `null`
+     * on transport success or an `Error` on failure.
+     */
+    send(
+      message: undefined,
+      handle: Socket<unknown>,
+      callback?: (err: Error | null) => void,
+    ): boolean;
+
+    close(): Promise<void>;
+    ref(): void;
+    unref(): void;
+  }
+
+  /**
    * @deprecated use {@link Bun.Spawn} instead
    */
   export import SpawnOptions = Spawn;

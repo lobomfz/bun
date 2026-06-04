@@ -122,6 +122,10 @@ function generate(ssl) {
         fn: "terminate",
         length: 0,
       },
+      sendHandle: {
+        fn: "sendHandle",
+        length: 1,
+      },
 
       listener: {
         getter: "getListener",

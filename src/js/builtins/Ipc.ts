@@ -213,6 +213,7 @@ export function serialize(_message, _handle, _options) {
  */
 export function parseHandle(target, serialized, fd) {
   const emit = $newZigFunction("ipc.zig", "emitHandleIPCMessage", 3);
+  const getAdoptHandle = $newZigFunction("ipc.zig", "getIpcAdoptHandle", 0);
   const net = require("node:net");
   // const dgram = require("node:dgram");
   switch (serialized.type) {
@@ -224,7 +225,15 @@ export function parseHandle(target, serialized, fd) {
       return;
     }
     case "net.Socket": {
-      throw new Error("TODO case net.Socket");
+      const adopt = getAdoptHandle();
+      if (adopt !== undefined) {
+        adopt(serialized.message, fd);
+        return;
+      }
+      const socket = new net.Socket({ readable: true, writable: true });
+      socket.connect({ fd });
+      emit(target, serialized.message, socket);
+      return;
     }
     case "dgram.Socket": {
       throw new Error("TODO case dgram.Socket");
